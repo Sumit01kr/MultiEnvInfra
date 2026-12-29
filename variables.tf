@@ -33,3 +33,9 @@ variable "noncurrent_version_expiration_days" {
   type    = number
   default = 30
 }
+
+variable "instance_type" {
+  description = "EC2 instance type for the server"
+  type        = string
+  default     = "t3.micro"
+}
