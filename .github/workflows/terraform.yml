@@ -1,0 +1,101 @@
+name: Terraform
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VERSION: "1.17.3"
+  AWS_REGION: ap-southeast-2
+  PROJECT_NAME: multienvinfra
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive -diff
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+  # Pull requests: show what would change in every environment
+  plan:
+    if: github.event_name == 'pull_request'
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, staging, prod]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ env.PROJECT_NAME }}-plan
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Init
+        run: |
+          terraform init \
+            -backend-config="bucket=tfstate-${PROJECT_NAME}-${{ vars.AWS_ACCOUNT_ID }}" \
+            -backend-config="key=${{ matrix.environment }}/terraform.tfstate"
+      - name: Plan
+        # The plan role is read-only, so it cannot take the state lock
+        run: |
+          terraform plan -lock=false -var-file="envs/${{ matrix.environment }}.tfvars" -out=tfplan
+          {
+            echo "### Plan: ${{ matrix.environment }}"
+            echo '```'
+            terraform show -no-color tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Merge to main: dev -> staging -> prod, stopping at the first failure
+  apply-dev:
+    if: github.event_name == 'push'
+    needs: validate
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/apply.yml
+    with:
+      environment: dev
+
+  apply-staging:
+    needs: apply-dev
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/apply.yml
+    with:
+      environment: staging
+
+  apply-prod:
+    needs: apply-staging
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/apply.yml
+    with:
+      environment: prod
