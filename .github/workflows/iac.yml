@@ -21,7 +21,7 @@ jobs:
     environment: ${{ github.base_ref || github.ref_name }}
 
     steps:
-      # Step 1: Checkout source code
+      # Step 1: Checkout source 
       - name: Checkout Code
         uses: actions/checkout@v4
 
