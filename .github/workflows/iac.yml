@@ -1,4 +1,3 @@
-
 name: Terraform CI/CD
 
 on:
@@ -25,12 +24,24 @@ on:
           - staging
           - prod
 
-jobs:
-  terraform:
-    name: Terraform Pipeline
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_ENV: ${{ inputs.environment || (github.base_ref || github.ref_name) == 'main' && 'prod' || github.base_ref || github.ref_name }}
+
+jobs:
+  # Runs on every push and PR. Never changes any infrastructure.
+  plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
     environment: ${{ inputs.environment || (github.base_ref || github.ref_name) == 'main' && 'prod' || github.base_ref || github.ref_name }}
+    outputs:
+      environment: ${{ steps.plan.outputs.environment }}
+      changes: ${{ steps.plan.outputs.changes }}
+      attempt: ${{ steps.plan.outputs.attempt }}
 
     steps:
       - name: Checkout Code
@@ -38,10 +49,13 @@ jobs:
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
+          # POC only: move these to environment secrets afterwards
           aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ vars.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -60,11 +74,87 @@ jobs:
         run: terraform validate
 
       - name: Terraform Plan
+        id: plan
         run: |
-          terraform plan \
-            -var-file="envs/${{ inputs.environment || ((github.base_ref || github.ref_name) == 'main' && 'prod' || github.base_ref || github.ref_name) }}.tfvars" \
-            -out=tfplan
+          # Exit codes: 0 = no changes, 1 = error, 2 = changes to apply
+          code=0
+          terraform plan -detailed-exitcode -var-file="envs/${TF_ENV}.tfvars" -out=tfplan || code=$?
+          if [ "$code" -eq 1 ]; then exit 1; fi
+
+          changes=false
+          if [ "$code" -eq 2 ]; then changes=true; fi
+
+          {
+            echo "environment=${TF_ENV}"
+            echo "changes=${changes}"
+            echo "attempt=${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Terraform plan: ${TF_ENV}"
+            echo '```'
+            terraform show -no-color tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save Plan
+        if: github.event_name != 'pull_request' && steps.plan.outputs.changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ github.run_attempt }}
+          path: tfplan
+          retention-days: 1
+
+  # Stops at the approval step first. "Re-run failed jobs" approves it and
+  # applies exactly the plan that was reviewed. Skipped for PRs and empty plans.
+  apply:
+    name: Terraform Apply
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.plan.outputs.environment }}
+    concurrency:
+      group: terraform-apply-${{ needs.plan.outputs.environment }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Waiting for approval
+        env:
+          PLAN_ATTEMPT: ${{ needs.plan.outputs.attempt }}
+        run: |
+          # Same attempt as the plan means nobody has reviewed it yet
+          if [ "$GITHUB_RUN_ATTEMPT" = "$PLAN_ATTEMPT" ]; then
+            echo "::error title=Approval needed::Review the plan in Summary, then click Re-run jobs > Re-run failed jobs to apply it."
+            exit 1
+          fi
+          echo "Approved by ${GITHUB_TRIGGERING_ACTOR}"
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ vars.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Terraform Init
+        run: |
+          terraform init -reconfigure \
+            -backend-config="bucket=${{ vars.BACKEND_BUCKET }}" \
+            -backend-config="key=${{ vars.TF_STATE_KEY }}" \
+            -backend-config="region=${{ vars.TF_STATE_REGION }}"
+
+      - name: Download Reviewed Plan
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ needs.plan.outputs.attempt }}
 
       - name: Terraform Apply
-        # if: github.event_name == 'workflow_dispatch'
-        run: terraform apply -auto-approve tfplan
+        run: terraform apply tfplan
