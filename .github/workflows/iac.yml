@@ -39,7 +39,7 @@ jobs:
 
       # Step 4: Terraform Init
       - name: Terraform Init
-        run: terraform init -reconfigure -backend-config="bucket=${{ vars.Backend_bucket }}" -backend-config="key=${{ vars.TF_STATE_KEY }}"
+        run: terraform init -reconfigure -backend-config="bucket=${{ vars.BACKEND_BUCKET }}" -backend-config="key=${{ vars.TF_STATE_KEY }}"
 
       # Step 5: Terraform Validate
       - name: Terraform Validate
