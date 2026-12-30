@@ -35,7 +35,6 @@ jobs:
         with:
           aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ vars.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ap-south-1
 
       # Step 4: Terraform Init
       - name: Terraform Init
