@@ -40,7 +40,6 @@ jobs:
     environment: ${{ inputs.environment || (github.base_ref || github.ref_name) == 'main' && 'prod' || github.base_ref || github.ref_name }}
     outputs:
       environment: ${{ steps.plan.outputs.environment }}
-      attempt: ${{ steps.plan.outputs.attempt }}
 
     steps:
       - name: Checkout Code
@@ -77,10 +76,7 @@ jobs:
         run: |
           terraform plan -var-file="envs/${TF_ENV}.tfvars" -out=tfplan
 
-          {
-            echo "environment=${TF_ENV}"
-            echo "attempt=${GITHUB_RUN_ATTEMPT}"
-          } >> "$GITHUB_OUTPUT"
+          echo "environment=${TF_ENV}" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Terraform plan: ${TF_ENV}"
@@ -93,17 +89,28 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: tfplan-${{ github.run_attempt }}
+          name: tfplan
+          overwrite: true
           path: tfplan
           retention-days: 1
 
-  # Stops at the approval step first. "Re-run failed jobs" approves it and
-  # applies exactly the plan that was reviewed. Always offered, even when
-  # the plan has no changes. Skipped only for PRs.
-  apply:
-    name: Terraform Apply
+  # Pauses here until a reviewer clicks "Approve and deploy".
+  # The pause comes from Required reviewers on the apply-approval environment
+  # (Settings > Environments). Without that rule, this job would not wait.
+  approve:
+    name: Approve Apply (${{ needs.plan.outputs.environment }})
     needs: plan
     if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: apply-approval
+    steps:
+      - name: Approved
+        run: echo "Apply approved for ${{ needs.plan.outputs.environment }}"
+
+  # Applies exactly the plan that was reviewed.
+  apply:
+    name: Terraform Apply
+    needs: [plan, approve]
     runs-on: ubuntu-latest
     environment: ${{ needs.plan.outputs.environment }}
     concurrency:
@@ -111,17 +118,6 @@ jobs:
       cancel-in-progress: false
 
     steps:
-      - name: Waiting for approval
-        env:
-          PLAN_ATTEMPT: ${{ needs.plan.outputs.attempt }}
-        run: |
-          # Same attempt as the plan means nobody has reviewed it yet
-          if [ "$GITHUB_RUN_ATTEMPT" = "$PLAN_ATTEMPT" ]; then
-            echo "::error title=Approval needed::Review the plan in Summary, then click Re-run jobs > Re-run failed jobs to apply it."
-            exit 1
-          fi
-          echo "Approved by ${GITHUB_TRIGGERING_ACTOR}"
-
       - name: Checkout Code
         uses: actions/checkout@v4
 
@@ -147,7 +143,7 @@ jobs:
       - name: Download Reviewed Plan
         uses: actions/download-artifact@v4
         with:
-          name: tfplan-${{ needs.plan.outputs.attempt }}
+          name: tfplan
 
       - name: Terraform Apply
         run: terraform apply tfplan
